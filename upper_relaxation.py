@@ -1,139 +1,151 @@
 import numpy as np
-import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from multiprocessing import cpu_count
-import os
+from multiprocessing import Pool
+from functools import partial
 
 
 def f(x: float, y: float) -> float:
-    """Правая часть уравнения Пуассона"""
-    return 2.0 * (x * x - x + 1.0) + 2.0 * (y * y - y + 1.0)
+    return 4.0 + 2.0 * x ** 2 - 2.0 * x + 2.0 * y ** 2 - 2.0 * y
 
 
-def compare_offense(object_vector: np.ndarray, compare_vec: np.ndarray) -> float:
-    """Вычисление максимальной разницы между двумя матрицами"""
-    return np.max(np.abs(compare_vec - object_vector))
+def worker_function(args, omega, h, n, max_iter, tolerance):
+    proc_id, num_procs = args
 
+    # Локальные массивы для этого процесса
+    local_u = np.zeros((n, n))  # Точное
+    local_f = np.zeros((n, n))  # Правое
 
-def update_chunk(args):
-    """Обновление чанка матрицы (красных или черных точек)"""
-    i_start, i_end, vec, vec_copy, is_red, omega, u_val, h_val, n = args
-    result_chunk = vec_copy[i_start:i_end].copy()
+    # Определяем диапазон строк для этого процесса
+    chunk_size = (n - 2) // num_procs
+    i_start = 1 + proc_id * chunk_size
+    i_end = min(i_start + chunk_size, n - 1)
 
-    for i in range(max(1, i_start), min(i_end, n - 1)):
-        row = result_chunk[i - i_start]
+    # Инициализация локальных данных
+    for i in range(i_start, i_end):
+        x = i * h
         for j in range(1, n - 1):
-            # Проверка: красные точки - четная сумма, черные - нечетная
-            if ((i + j) % 2 == 0) == is_red:
-                x = i / u_val
-                y = j / u_val
-                row[j] = (omega / 4.0) * (
-                        vec[i - 1][j] +
-                        vec[i + 1][j] +
-                        vec[i][j - 1] +
-                        vec[i][j + 1] -
-                        h_val * h_val * f(x, y)
-                ) + (1.0 - omega) * vec[i][j]
+            y = j * h
+            local_f[i, j] = f(x, y)
 
-    return i_start, result_chunk
+    # Инициализация граничных условий (только для крайних процессов)
+    if proc_id == 0:
+        for j in range(n):
+            y = j * h
+            local_u[0, j] = y * y - y + 1.0
+            local_u[n - 1, j] = y * y - y + 1.0
+    if proc_id == num_procs - 1 or i_end >= n - 1:
+        for j in range(n):
+            y = j * h
+            local_u[n - 1, j] = y * y - y + 1.0
+
+    # Общие граничные условия по y
+    for i in range(i_start, i_end):
+        x = i * h
+        local_u[i, 0] = x * x - x + 1.0
+        local_u[i, n - 1] = x * x - x + 1.0
+
+    # Локальный итерационный процесс
+    local_max_change = 0.0
+
+    for iteration in range(max_iter):
+        max_change = 0.0
+
+        # Красные точки
+        for i in range(i_start, i_end):
+            j_start = 1 if (i % 2 == 0) else 2
+            for j in range(j_start, n - 1, 2):
+                old = local_u[i, j]
+                gs = 0.25 * (local_u[i - 1, j] + local_u[i + 1, j] +
+                             local_u[i, j - 1] + local_u[i, j + 1] - h * h * local_f[i, j])
+
+                local_u[i, j] = (1.0 - omega) * old + omega * gs
+                change = abs(local_u[i, j] - old)
+                if change > max_change:
+                    max_change = change
+
+        # Черные точки
+        for i in range(i_start, i_end):
+            j_start = 1 if (i % 2 == 1) else 2
+            for j in range(j_start, n - 1, 2):
+                old = local_u[i, j]
+                gs = 0.25 * (local_u[i - 1, j] + local_u[i + 1, j] +
+                             local_u[i, j - 1] + local_u[i, j + 1] - h * h * local_f[i, j])
+
+                local_u[i, j] = (1.0 - omega) * old + omega * gs
+                change = abs(local_u[i, j] - old)
+                if change > max_change:
+                    max_change = change
+
+        local_max_change = max(local_max_change, max_change)
+
+        if max_change < tolerance:
+            break
+
+    return proc_id, local_u[i_start:i_end, :], local_max_change
 
 
-def main():
-    # Настройка количества потоков
-    if len(sys.argv) > 1:
-        num_threads = int(sys.argv[1])
-    else:
-        num_threads = cpu_count()
-
-    print(f"Using {num_threads} threads")
+def main_simple_parallel():
+    num_processes = 8
+    n = 256
+    omega = 1.89
+    h = 1.0 / (n - 1)
+    max_iter = 20000
+    tolerance = 1e-3
 
     start_time = time.time()
 
-    # Параметры метода
-    omega = 1.99  # Параметр релаксации (почти оптимальный для метода SOR)
-    n = 1024
-    u_val = n - 1
-    h = 1.0 / u_val
-    steps = 500000
+    with Pool(processes=num_processes) as pool:
+        # Подготавливаем аргументы для каждого процесса
+        args_list = [(i, num_processes) for i in range(num_processes)]
 
-    # Инициализация массивов
-    vec = np.zeros((n, n), dtype=np.float32)
-    p_vec = np.zeros((n, n), dtype=np.float32)
+        worker_func = partial(worker_function,
+                              omega=omega, h=h, n=n,
+                              max_iter=max_iter, tolerance=tolerance)
 
-    # Задание граничных условий
-    x_vals = np.linspace(0, 1, n)
-    boundary_vals = x_vals ** 2 - x_vals + 1.0
+        results = pool.map(worker_func, args_list)
 
-    vec[:, 0] = boundary_vals
-    vec[:, n - 1] = boundary_vals
-    vec[0, :] = boundary_vals
-    vec[n - 1, :] = boundary_vals
+    # Собираем результаты
+    full_u = np.zeros((n, n))
+    max_change_global = 0.0
 
-    # Вычисление точного решения
-    X, Y = np.meshgrid(x_vals, x_vals, indexing='ij')
-    p_vec = (X ** 2 - X + 1.0) * (Y ** 2 - Y + 1.0)
+    for proc_id, local_u, local_max_change in results:
+        chunk_size = (n - 2) // num_processes
+        i_start = 1 + proc_id * chunk_size
+        i_end = min(i_start + chunk_size, n - 1)
 
-    vec_copy = vec.copy()
+        full_u[i_start:i_end, :] = local_u
+        max_change_global = max(max_change_global, local_max_change)
 
-    # Подготовка чанков для параллельной обработки
-    chunk_size = max(1, n // num_threads)
+    # Добавляем граничные условия
+    for j in range(n):
+        y = j * h
+        full_u[0, j] = y * y - y + 1.0
+        full_u[n - 1, j] = y * y - y + 1.0
 
-    counts = 0
-    converged = False
+    for i in range(n):
+        x = i * h
+        full_u[i, 0] = x * x - x + 1.0
+        full_u[i, n - 1] = x * x - x + 1.0
 
-    for step in range(steps):
-        counts += 1
+        elapsed_time = time.time() - start_time
 
-        # Обновление красных точек (четные i+j)
-        red_chunks = []
-        for i in range(0, n, chunk_size):
-            red_chunks.append((i, min(i + chunk_size, n), vec, vec_copy, True, omega, u_val, h, n))
+        # Вычисление ошибки
+        final_error = 0.0
+        for i in range(n):
+            x = i * h
+            for j in range(n):
+                y = j * h
+                exact = (x * x - x + 1.0) * (y * y - y + 1.0)
+                err = abs(full_u[i, j] - exact)
+                if err > final_error:
+                    final_error = err
 
-        with ThreadPoolExecutor(max_workers=num_threads) as executor:
-            futures = [executor.submit(update_chunk, chunk) for chunk in red_chunks]
+        print(f"Использовано процессов: {num_processes}")
+        print(f"Потрачено времени: {elapsed_time:.2f} сек")
+        print(f"Максимальная ошибка: {final_error:.6e}")
 
-            for future in as_completed(futures):
-                i_start, updated_chunk = future.result()
-                vec_copy[i_start:i_start + len(updated_chunk)] = updated_chunk
-
-        vec = vec_copy.copy()
-
-        # Обновление черных точек (нечетные i+j)
-        black_chunks = []
-        for i in range(0, n, chunk_size):
-            black_chunks.append((i, min(i + chunk_size, n), vec, vec_copy, False, omega, u_val, h, n))
-
-        with ThreadPoolExecutor(max_workers=num_threads) as executor:
-            futures = [executor.submit(update_chunk, chunk) for chunk in black_chunks]
-
-            for future in as_completed(futures):
-                i_start, updated_chunk = future.result()
-                vec_copy[i_start:i_start + len(updated_chunk)] = updated_chunk
-
-        vec = vec_copy.copy()
-
-        # Проверка сходимости каждые 500 итераций
-        if counts % 500 == 0:
-            difference = compare_offense(p_vec, vec_copy)
-            print(f"{counts} iteration, max difference between real and close result is: {difference}")
-
-            if difference <= 0.001:
-                converged = True
-                break
-
-    # Сохранение результатов
-    np.savetxt("u_result.txt",
-               np.column_stack([X.flatten(), Y.flatten(), vec_copy.flatten()]),
-               header="x\ty\tu(x,y)",
-               fmt="%.5f\t%.5f\t%.8f",
-               comments='')
-
-    elapsed_time = time.time() - start_time
-    print(f"Time elapsed in main loop: {elapsed_time:.2f} seconds")
-    print(f"Converged: {converged}, Iterations: {counts}")
-    print("done")
+        return full_u
 
 
 if __name__ == "__main__":
-    main()
+    main_simple_parallel()
